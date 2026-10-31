@@ -62,16 +62,16 @@ template<> __device__ __forceinline__ nv_bfloat16 from_float<nv_bfloat16>(float 
 #ifndef COMFY_BUILD_CONVROT_FAST
 constexpr int kInt8Threads = 256;
 
+// In fp32 whatever the input dtype: the dequant side multiplies by the fp32 scale, and
+// rounding the quotient to bf16 leaves a 0.5 step above 64.
 template<typename T>
 __device__ __forceinline__ float quant_div_to_float(T val, float scale) {
-    const float scale_t = to_float(from_float<T>(scale));
-    return to_float(from_float<T>(to_float(val) / scale_t));
+    return to_float(val) / scale;
 }
 
 template<typename T>
 __device__ __forceinline__ float quant_div_float_to_float(float val, float scale) {
-    const float scale_t = to_float(from_float<T>(scale));
-    return to_float(from_float<T>(to_float(from_float<T>(val)) / scale_t));
+    return val / scale;
 }
 
 template<typename T>
@@ -2219,7 +2219,9 @@ void launch_quantize_int8_rowwise_convrot_kernel(
         throw std::runtime_error("convrot fused kernel only supports K <= INT_MAX");
     }
 
-#ifdef COMFY_HAVE_CONVROT_BF16
+// The fast kernel holds the rotated row in bf16 and multiplies by rcp.approx of the
+// bf16-rounded scale: the roundings the fp32 division removes. It stays off.
+#if defined(COMFY_HAVE_CONVROT_BF16) && defined(COMFY_CONVROT_FAST_BF16_DIVISION)
     if (!stochastic && num_cols <= 16384 && num_rows > 8) {
         if (comfy::try_quantize_int8_convrot_fast(
                 input, output, static_cast<float *>(scales), num_rows, int(num_cols), input_dtype_code, stream))
@@ -2544,7 +2546,7 @@ void launch_quantize_int8_rowwise_convrot64_kernel(
         throw std::runtime_error("convrot64 fused kernel: rms_norm activation requires a weight");
     }
 
-#ifdef COMFY_HAVE_CONVROT_BF16
+#if defined(COMFY_HAVE_CONVROT_BF16) && defined(COMFY_CONVROT_FAST_BF16_DIVISION)
     if (!stochastic && act_code == comfy::kActNone && num_cols <= 16384 &&
         comfy::try_quantize_int8_convrot_fast(
             input, output, static_cast<float *>(scales), num_rows, int(num_cols), input_dtype_code, stream))
