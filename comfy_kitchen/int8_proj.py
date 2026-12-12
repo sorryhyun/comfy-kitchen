@@ -1,0 +1,213 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""ConvRot INT8 activations with a rank projection read in the same pass, and the INT8
+GEMM on activations quantized ahead of it.
+
+``quantize_int8_convrot_proj(x, proj)`` returns what ``int8_linear(convrot=True)``
+quantizes ``x`` to (per-256-column regular Hadamard, per-row INT8, division in fp32)
+together with ``x @ proj.T``: a LoRA's down projection, or several stacked, reads the
+same rows the quantizer reads, so x crosses HBM once for both.
+``int8_mm_quantized`` is the GEMM half of ``int8_linear``."""
+
+from __future__ import annotations
+
+import torch
+
+__all__ = ["int8_mm_quantized", "quantize_int8_convrot_proj"]
+
+GROUP = 256
+
+try:
+    import triton
+    import triton.language as tl
+    from triton.language.extra import libdevice
+
+    _HAVE_TRITON = True
+except ImportError:  # pragma: no cover
+    _HAVE_TRITON = False
+
+
+if _HAVE_TRITON:
+
+    @triton.jit
+    def _h256(x, bm: tl.constexpr):
+        """(bm, 256) fp32 rows times the normalised regular Hadamard H4⊗H4⊗H4⊗H4, up to
+        a reversal of the 256 columns, which the caller applies. Row k of H4 is
+        s - 2·x[3 - k]: per base-4 digit that is 0.5·s - x, and the four digit
+        reversals compose into one reversal of the group."""
+        y = tl.reshape(x, (bm, 4, 4, 4, 4))
+        y = 0.5 * tl.sum(y, axis=1, keep_dims=True) - y
+        y = 0.5 * tl.sum(y, axis=2, keep_dims=True) - y
+        y = 0.5 * tl.sum(y, axis=3, keep_dims=True) - y
+        y = 0.5 * tl.sum(y, axis=4, keep_dims=True) - y
+        return tl.reshape(y, (bm, 256))
+
+    @triton.jit
+    def _convrot_proj_kernel(
+        x_ptr, p_ptr, q_ptr, s_ptr, h_ptr,
+        m, k, r,
+        bm: tl.constexpr, br: tl.constexpr, has_p: tl.constexpr,
+    ):
+        # Two passes over each row block: the absmax needs the whole rotated row before
+        # any of it is quantized. The grid is a few blocks per SM, so the second pass
+        # reads the block back from L2.
+        cols = tl.arange(0, 256)
+        for rb in range(tl.program_id(0), tl.cdiv(m, bm), tl.num_programs(0)):
+            rows = rb * bm + tl.arange(0, bm)
+            rmask = rows < m
+            xrow = x_ptr + rows.to(tl.int64)[:, None] * k + cols[None, :]
+            amax = tl.zeros((bm,), tl.float32)
+            if has_p:
+                rr = tl.arange(0, br)
+                acc = tl.zeros((bm, br), tl.float32)
+                prow = p_ptr + rr[None, :] * k + cols[:, None]
+            for g in range(0, k // 256):
+                x = tl.load(xrow + g * 256, mask=rmask[:, None], other=0.0,
+                            eviction_policy="evict_last")
+                if has_p:
+                    p = tl.load(prow + g * 256, mask=(rr < r)[None, :], other=0.0)
+                    acc = tl.dot(x.to(h_ptr.dtype.element_ty), p.to(h_ptr.dtype.element_ty), acc)
+                y = _h256(x.to(tl.float32), bm)
+                amax = tl.maximum(amax, tl.max(tl.abs(y), axis=1))
+            scale = tl.maximum(amax * (1.0 / 127.0), 1e-30)
+            tl.store(s_ptr + rows, scale, mask=rmask)
+            if has_p:
+                tl.store(
+                    h_ptr + rows.to(tl.int64)[:, None] * r + rr[None, :],
+                    acc.to(h_ptr.dtype.element_ty),
+                    mask=rmask[:, None] & (rr < r)[None, :],
+                )
+            inv = 1.0 / scale
+            qrow = q_ptr + rows.to(tl.int64)[:, None] * k + cols[None, :]
+            for g in range(0, k // 256):
+                x = tl.load(xrow + g * 256, mask=rmask[:, None], other=0.0,
+                            eviction_policy="evict_first")
+                y = _h256(x.to(tl.float32), bm)
+                v = libdevice.rint(y * inv[:, None])
+                v = tl.minimum(tl.maximum(v, -128.0), 127.0).to(tl.int8)
+                tl.store(qrow + g * 256, tl.flip(v, 1), mask=rmask[:, None])
+
+
+_sm_count: dict[int, int] = {}
+
+
+def _launch_config(k: int, r: int) -> tuple[int, int, int]:
+    """(rows per block, warps, blocks per SM; 0 = one block per row block), from a sweep on
+    an RTX 5070 Ti at 4096 rows: the projection wants wide blocks, the bare quantizer
+    narrow ones."""
+    if r == 0:
+        return 16, 8, 2
+    if r > 32:
+        return 64, 8, 2
+    return 32, 4, 4 if k <= 4096 else 0
+
+
+def _eager(x, proj, out_dtype):
+    from comfy_kitchen.backends.eager.quantization import quantize_and_rotate_rowwise
+    from comfy_kitchen.tensor.int8_utils import _build_hadamard
+
+    h = _build_hadamard(GROUP, device=x.device, dtype=torch.float32)
+    q, s = quantize_and_rotate_rowwise(x.float(), h, GROUP)
+    proj_out = None if proj is None else (x.to(out_dtype) @ proj.to(out_dtype).T)
+    return q, s.float().reshape(-1, 1), proj_out
+
+
+def quantize_int8_convrot_proj(
+    x: torch.Tensor,
+    proj: torch.Tensor | None = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """ConvRot INT8 quantization of ``x`` (M, K) with ``x @ proj.T`` from the same read.
+
+    Args:
+        x: (M, K) activations, bf16, fp16 or fp32; K a multiple of 256.
+        proj: optional (R, K) projection, any float dtype; multiplied in ``out_dtype``
+            with fp32 accumulation, as ``F.linear(x.to(out_dtype), proj.to(out_dtype))``.
+        out_dtype: dtype of the projection output, bf16 or fp16.
+
+    Returns:
+        ``(q, scale, h)``: int8 (M, K) rotated rows, fp32 (M, 1) row scales, and the
+        (M, R) projection in ``out_dtype`` (None without ``proj``). ``q`` and ``scale``
+        are what ``int8_linear(convrot=True, convrot_groupsize=256)`` multiplies.
+    """
+    if x.dim() != 2 or x.shape[-1] % GROUP:
+        raise ValueError(f"quantize_int8_convrot_proj: x must be (M, K) with K % {GROUP} == 0")
+    if proj is not None and (proj.dim() != 2 or proj.shape[1] != x.shape[1]):
+        raise ValueError("quantize_int8_convrot_proj: proj must be (R, K)")
+    if not (x.is_cuda and _HAVE_TRITON):
+        return _eager(x, proj, out_dtype)
+    x = x.contiguous()
+    m, k = x.shape
+    q = torch.empty((m, k), dtype=torch.int8, device=x.device)
+    s = torch.empty((m, 1), dtype=torch.float32, device=x.device)
+    r = 0 if proj is None else proj.shape[0]
+    h = None if proj is None else torch.empty((m, r), dtype=out_dtype, device=x.device)
+    if m == 0:
+        return q, s, h
+    if proj is not None:
+        proj = proj.contiguous()
+    bm, warps, per_sm = _launch_config(k, r)
+    blocks = triton.cdiv(m, bm)
+    if per_sm:
+        dev = x.device.index if x.device.index is not None else torch.cuda.current_device()
+        if dev not in _sm_count:
+            _sm_count[dev] = torch.cuda.get_device_properties(dev).multi_processor_count
+        blocks = min(blocks, _sm_count[dev] * per_sm)
+    with torch.cuda.device(x.device):
+        _convrot_proj_kernel[(blocks,)](
+            x, x if proj is None else proj, q, s,
+            torch.empty(0, dtype=out_dtype, device=x.device) if h is None else h,
+            m, k, r,
+            bm=bm, br=max(16, triton.next_power_of_2(r)), has_p=proj is not None,
+            num_warps=warps, num_stages=2,
+        )
+    return q, s, h
+
+
+def int8_mm_quantized(
+    x_qdata: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """``(x_qdata · x_scale) @ (weight · weight_scale).T [+ bias]`` in ``out_dtype``:
+    ``int8_linear``'s GEMM on activations quantized ahead of it.
+
+    Args:
+        x_qdata: int8 (M, K); x_scale: fp32 (M, 1) row scales.
+        weight: int8 (N, K); weight_scale: fp32 per-row (N,) / (N, 1) or a scalar.
+    """
+    from comfy_kitchen.backends import cuda as ckc
+    from comfy_kitchen.backends.eager.quantization import DTYPE_TO_CODE
+
+    m = x_qdata.shape[0]
+    n = weight.shape[0]
+    if not x_qdata.is_cuda or ckc._C is None:
+        out = (x_qdata.float() @ weight.float().T) * x_scale.float().reshape(-1, 1)
+        out = out * weight_scale.float().reshape(1, -1)
+        if bias is not None:
+            out = out + bias.float()
+        return out.to(out_dtype)
+    x_qdata = x_qdata.contiguous()
+    x_scale = x_scale.float().contiguous()
+    weight = weight.contiguous()
+    stream = torch.cuda.current_stream(x_qdata.device).cuda_stream
+    code = DTYPE_TO_CODE[out_dtype]
+    out = torch.empty((m, n), dtype=out_dtype, device=x_qdata.device)
+    ws = ckc._int8_weight_scale_arg(weight_scale, x_qdata.device)
+    bias_arg = (ckc._gemm_vector_arg(bias, x_qdata.device, out_dtype) if bias is not None
+                else ckc._empty_cuda_tensor(x_qdata.device, out_dtype))
+    w = ckc._wrap_for_dlpack
+    if ckc._cuda_device_supports_cutlass_int8_dequant(x_qdata):
+        ws_n = ws if ws.numel() == n else ws.reshape(-1).expand(n).contiguous()
+        if ckc._C.cutlass_int8_dequant(
+            w(x_qdata), w(weight), w(x_scale), w(ws_n), w(bias_arg), w(out), code, stream
+        ):
+            return out
+    out_int32 = torch.empty((m, n), dtype=torch.int32, device=x_qdata.device)
+    ckc._C.cublas_gemm_int8(w(x_qdata), w(weight), w(out_int32), w(ckc.get_cublas_workspace()), stream)
+    ckc._C.dequantize_int8_linear(w(out_int32), w(x_scale), w(ws), w(bias_arg), w(out), code, stream)
+    return out
