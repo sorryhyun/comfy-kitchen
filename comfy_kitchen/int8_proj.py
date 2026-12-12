@@ -92,15 +92,24 @@ if _HAVE_TRITON:
 _sm_count: dict[int, int] = {}
 
 
-def _launch_config(k: int, r: int) -> tuple[int, int, int]:
+def _launch_config(k: int, r: int, x_bytes: int) -> tuple[int, int, int]:
     """(rows per block, warps, blocks per SM; 0 = one block per row block), from a sweep on
     an RTX 5070 Ti at 4096 rows: the projection wants wide blocks, the bare quantizer
-    narrow ones."""
+    narrow ones. Rows per block shrink until one group of x and of the projection fit
+    the shared memory the dot stages them in."""
     if r == 0:
         return 16, 8, 2
-    if r > 32:
-        return 64, 8, 2
-    return 32, 4, 4 if k <= 4096 else 0
+    bm, warps, per_sm = (64, 8, 2) if r > 32 else (32, 4, 4 if k <= 4096 else 0)
+    br = max(16, triton.next_power_of_2(r))
+    while bm > 16 and GROUP * (bm * x_bytes + br * 2) > _SMEM_BUDGET:
+        bm //= 2
+    return bm, warps, per_sm
+
+
+# 96 KiB: under the 99 KiB a block gets on sm_86 / sm_89 / sm_120
+_SMEM_BUDGET = 96 * 1024
+# the widest projection held in registers; wider ones run as a separate F.linear
+MAX_PROJ = 128
 
 
 def _eager(x, proj, out_dtype):
@@ -124,6 +133,7 @@ def quantize_int8_convrot_proj(
         x: (M, K) activations, bf16, fp16 or fp32; K a multiple of 256.
         proj: optional (R, K) projection, any float dtype; multiplied in ``out_dtype``
             with fp32 accumulation, as ``F.linear(x.to(out_dtype), proj.to(out_dtype))``.
+            Past ``MAX_PROJ`` rows it is that F.linear, after the quantizer.
         out_dtype: dtype of the projection output, bf16 or fp16.
 
     Returns:
@@ -145,9 +155,12 @@ def quantize_int8_convrot_proj(
     h = None if proj is None else torch.empty((m, r), dtype=out_dtype, device=x.device)
     if m == 0:
         return q, s, h
+    if r > MAX_PROJ:
+        q, s, _ = quantize_int8_convrot_proj(x)
+        return q, s, x.to(out_dtype) @ proj.to(out_dtype).T
     if proj is not None:
-        proj = proj.contiguous()
-    bm, warps, per_sm = _launch_config(k, r)
+        proj = proj.to(out_dtype).contiguous()
+    bm, warps, per_sm = _launch_config(k, r, x.element_size())
     blocks = triton.cdiv(m, bm)
     if per_sm:
         dev = x.device.index if x.device.index is not None else torch.cuda.current_device()

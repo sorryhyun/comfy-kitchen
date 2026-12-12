@@ -15,7 +15,7 @@ def _rel(a, b):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize(("m", "k", "r"), [(1, 256, 8), (333, 1024, 16), (512, 3072, 96), (64, 8192, 32)])
+@pytest.mark.parametrize(("m", "k", "r"), [(1, 256, 8), (333, 1024, 16), (512, 3072, 96), (64, 8192, 32), (40, 512, 192)])
 def test_quantizer_matches_int8_linear_and_projection_matches_linear(dtype, m, k, r):
     torch.manual_seed(0)
     x = torch.randn(m, k, device="cuda")
