@@ -10,6 +10,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cudaTypedefs.h>
+
+// sm_120 and sm_121 run cp.async.bulk* as a device syscall, and a kernel with one makes
+// the driver hold a 14.5 KB stack for every thread the card can run (1.39 GB on 70 SMs).
+// Those targets take the cp.async.cg load of the sm_8x images.
+#define COMFY_CONVROT_BULK_LOAD (__CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1200)
 #else
 #include "utils.cuh"
 #include "dtype_dispatch.cuh"
@@ -583,11 +588,11 @@ __global__ __launch_bounds__(64) void quantize_int8_rowwise_convrot_bf16_kernel(
     const __grid_constant__ CUtensorMap input, int8_t *__restrict__ q, float *__restrict__ scales,
     const nv_bfloat16 *__restrict__ raw_input) {
     __shared__ __align__(1024) float shared[4096];
-#if __CUDA_ARCH__ >= 900
+#if COMFY_CONVROT_BULK_LOAD
     __shared__ __align__(8) uint64_t barrier;
 #endif
     __shared__ float peaks[2];
-#if __CUDA_ARCH__ >= 900
+#if COMFY_CONVROT_BULK_LOAD
     unsigned sm = unsigned(__cvta_generic_to_shared(shared)),
              bar = unsigned(__cvta_generic_to_shared(&barrier));
     int t = threadIdx.x, row = blockIdx.x;
@@ -638,7 +643,7 @@ __global__ __launch_bounds__(256) void quantize_convrot_runtime(
     __shared__ float peaks[8];
     int t = threadIdx.x, row = blockIdx.x;
     unsigned sm = unsigned(__cvta_generic_to_shared(shared));
-#if __CUDA_ARCH__ >= 900
+#if COMFY_CONVROT_BULK_LOAD
     __shared__ __align__(8) uint64_t barrier;
     unsigned bar = unsigned(__cvta_generic_to_shared(&barrier));
     int bytes = blockDim.x * 64 * 2;
@@ -2054,6 +2059,9 @@ quantize_int8_convrot_cluster_kernel(
 } // namespace
 
 #ifdef COMFY_BUILD_CONVROT_FAST
+// The targets whose image loads a row with the bulk tensor copy (COMFY_CONVROT_BULK_LOAD).
+static bool convrot_bulk_load(int cc) { return cc >= 90 && cc < 120; }
+
 static bool convrot_has_image(int cc) {
     constexpr int images[] = {COMFY_CONVROT_CCS};
     for (int image : images) {
@@ -2082,7 +2090,7 @@ bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scal
         return false;
     const int threads = ((columns / 64 + 31) / 32) * 32;
     CUtensorMap map{};
-    if (cc >= 90) {
+    if (convrot_bulk_load(cc)) {
         // Resolve once, without adding a libcuda dependency. Encoding is host-only
         // and uses the current call's pointer and dimensions, including in capture.
         static const auto encode = []() -> PFN_cuTensorMapEncodeTiled_v12000 {
@@ -2220,8 +2228,11 @@ void launch_quantize_int8_rowwise_convrot_kernel(
     }
 
 // The fast kernel holds the rotated row in bf16 and multiplies by rcp.approx of the
-// bf16-rounded scale: the roundings the fp32 division removes. It stays off.
-#if defined(COMFY_HAVE_CONVROT_BF16) && defined(COMFY_CONVROT_FAST_BF16_DIVISION)
+// bf16-rounded scale: the roundings the fp32 division removes. int8_linear's quantizer
+// keeps it off (COMFY_CONVROT_FAST_BF16_DIVISION). This standalone quantizer runs it: a
+// trainer calls it on the backward's dY, where it leaves a LoRA gradient within 1% of
+// fp32 division's.
+#if defined(COMFY_HAVE_CONVROT_BF16)
     if (!stochastic && num_cols <= 16384 && num_rows > 8) {
         if (comfy::try_quantize_int8_convrot_fast(
                 input, output, static_cast<float *>(scales), num_rows, int(num_cols), input_dtype_code, stream))

@@ -43,3 +43,23 @@ def test_without_projection_and_empty_rows():
     assert q.shape == (0, 512) and s.shape == (0, 1) and h.shape == (0, 4)
     _, _, h = ck.quantize_int8_convrot_proj(torch.randn(4, 512, device="cuda"))
     assert h is None
+
+
+@pytest.mark.parametrize("k", [3072, 8192, 9216, 16384])
+def test_standalone_quantizer_fast_rows_feed_the_gemm(k):
+    """The standalone ConvRot quantizer on bf16 rows of 3072 to 16384 columns (the fast
+    kernel where the build has it), then int8_mm_quantized, against int8_linear."""
+    from comfy_kitchen.backends import cuda as ckc
+
+    torch.manual_seed(0)
+    x = torch.randn(333, k, device="cuda")
+    x[:, torch.randperm(k)[:8]] *= 30
+    x = x.bfloat16()
+    weight, weight_scale = quantize_int8_convrot_weight(torch.randn(320, k, device="cuda"), 256)
+    q, s = ckc.quantize_int8_rowwise_convrot(x, 256)
+    y = ck.int8_mm_quantized(q, s, weight, weight_scale, out_dtype=torch.bfloat16)
+    y_ref = ck.int8_linear(
+        x, weight, weight_scale, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=256
+    )
+    # the fast kernel's bf16 rounding of the row, scale and quotient
+    assert _rel(y, y_ref) < 2e-2
