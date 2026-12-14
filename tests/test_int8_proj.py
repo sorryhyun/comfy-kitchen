@@ -61,5 +61,45 @@ def test_standalone_quantizer_fast_rows_feed_the_gemm(k):
     y_ref = ck.int8_linear(
         x, weight, weight_scale, out_dtype=torch.bfloat16, convrot=True, convrot_groupsize=256
     )
-    # the fast kernel's bf16 rounding of the row, scale and quotient
+    # below sm_100 the fast kernel rounds the row, scale and quotient to bf16
     assert _rel(y, y_ref) < 2e-2
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("k", [2048, 3072, 4096, 6144, 8192, 9216, 16384])
+def test_fast_quantizer_gives_fp32_division_codes(dtype, k):
+    """From sm_100 the fast ConvRot kernel packs from fp32: a 16-bit row gets the codes and
+    scale of the same row cast to fp32 (which the fast kernel does not take), from
+    int8_linear's quantizer and from the standalone one, on activation-like and
+    gradient-like rows."""
+    from comfy_kitchen.backends import cuda as ckc
+
+    if torch.cuda.get_device_capability() < (10, 0):
+        pytest.skip("the fast kernel packs from bf16 below sm_100")
+    torch.manual_seed(0)
+    for m in (9, 333):
+        act = torch.randn(m, k, device="cuda")
+        act[:, torch.randperm(k)[:8]] *= 30
+        grad = torch.distributions.StudentT(3.0).sample((m, k)).cuda() * 1e-3
+        for x in (act.to(dtype), grad.to(dtype)):
+            q_ref, s_ref = ckc.quantize_int8_rowwise_convrot64(x.float(), 256)
+            for quantize in (ckc.quantize_int8_rowwise_convrot64, ckc.quantize_int8_rowwise_convrot):
+                q, s = quantize(x, 256)
+                assert torch.equal(q, q_ref) and torch.equal(s, s_ref)
+
+
+def test_fast_quantizer_keeps_the_nan_codes():
+    """A NaN or an all-zero row in a 16-bit input quantizes as it does in the same input
+    cast to fp32, on the widths the fast kernel takes."""
+    from comfy_kitchen.backends import cuda as ckc
+
+    if torch.cuda.get_device_capability() < (10, 0):
+        pytest.skip("the fast kernel packs from bf16 below sm_100")
+    torch.manual_seed(0)
+    for k in (2048, 3072):
+        x = torch.randn(16, k, device="cuda").bfloat16()
+        x[1, 5] = float("nan")
+        x[4] = 0
+        q_ref, s_ref = ckc.quantize_int8_rowwise_convrot64(x.float(), 256)
+        q, s = ckc.quantize_int8_rowwise_convrot64(x, 256)
+        assert torch.equal(q, q_ref) and torch.equal(s, s_ref)

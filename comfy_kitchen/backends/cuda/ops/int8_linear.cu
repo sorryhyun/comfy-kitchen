@@ -15,6 +15,11 @@
 // the driver hold a 14.5 KB stack for every thread the card can run (1.39 GB on 70 SMs).
 // Those targets take the cp.async.cg load of the sm_8x images.
 #define COMFY_CONVROT_BULK_LOAD (__CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1200)
+// sm_100 and later convert fp32 pairs straight to S2F6 bytes, so those images hold the
+// rotated row in fp32 and multiply by the reciprocal of the fp32 scale: the codes of the
+// fp32-division quantizer, in the same number of registers as the bf16 pack. Earlier
+// targets keep the bf16 numerator, scale and quotient.
+#define COMFY_CONVROT_FP32_PACK (__CUDA_ARCH__ >= 1000)
 #else
 #include "utils.cuh"
 #include "dtype_dispatch.cuh"
@@ -33,7 +38,7 @@
 
 #ifdef COMFY_HAVE_CONVROT_BF16
 namespace comfy {
-bool try_quantize_int8_convrot_fast(const void *, void *, float *, int64_t, int, int, cudaStream_t);
+bool try_quantize_int8_convrot_fast(const void *, void *, float *, int64_t, int, int, cudaStream_t, bool);
 }
 #endif
 
@@ -482,7 +487,48 @@ __device__ __forceinline__ void convrot_read_row(const float *shared, float (&v)
     }
 }
 
-// Keep the rotation, row maximum, scale and output packing in one body.
+#if COMFY_CONVROT_FP32_PACK
+// Four fp32 values times the reciprocal scale, to four INT8 bytes. The scale byte 0x85
+// is 2**6, which makes the S2F6 fixed-point byte the INT8 code; the converter rounds to
+// nearest even and saturates above, and the lower clamp keeps CK's NaN convention.
+__device__ __forceinline__ unsigned convrot_pack_f32(float2 a, float2 b, float inv) {
+    unsigned out;
+    asm("{ .reg .b64 mul,tmp; .reg .f32 c0,c1,c2,c3; .reg .b16 lo,hi,sf;"
+        "mov.b64 mul,{%5,%5}; mov.b64 tmp,{%1,%2}; mul.rn.ftz.f32x2 tmp,tmp,mul; mov.b64 {c0,c1},tmp;"
+        "mov.b64 tmp,{%3,%4}; mul.rn.ftz.f32x2 tmp,tmp,mul; mov.b64 {c2,c3},tmp;"
+        "max.ftz.f32 c0,c0,0fc3000000; max.ftz.f32 c1,c1,0fc3000000;"
+        "max.ftz.f32 c2,c2,0fc3000000; max.ftz.f32 c3,c3,0fc3000000;"
+        "mov.b16 sf,0x8585;"
+        "cvt.rn.satfinite.scaled::n2::ue8m0.s2f6x2.f32 lo,c1,c0,sf;"
+        "cvt.rn.satfinite.scaled::n2::ue8m0.s2f6x2.f32 hi,c3,c2,sf;"
+        "mov.b32 %0,{lo,hi}; }"
+        : "=r"(out)
+        : "f"(a.x), "f"(a.y), "f"(b.x), "f"(b.y), "f"(inv));
+    return out;
+}
+using ConvRotHeld = float2;
+template <bool BFloat> __device__ __forceinline__ ConvRotHeld convrot_hold(float2 y) { return y; }
+template <bool BFloat>
+__device__ __forceinline__ unsigned convrot_pack(ConvRotHeld a, ConvRotHeld b, float inv) {
+    return convrot_pack_f32(a, b, inv);
+}
+template <typename Input> __device__ __forceinline__ float convrot_divisor(float scale) { return scale; }
+#else
+using ConvRotHeld = unsigned;
+template <bool BFloat> __device__ __forceinline__ ConvRotHeld convrot_hold(float2 y) {
+    return convrot_numerator<BFloat>(y);
+}
+template <bool BFloat>
+__device__ __forceinline__ unsigned convrot_pack(ConvRotHeld a, ConvRotHeld b, float inv) {
+    return convrot_encode_int8x4<BFloat>(a, b, inv);
+}
+template <typename Input> __device__ __forceinline__ float convrot_divisor(float scale) {
+    return to_float(from_float<Input>(scale));
+}
+#endif
+
+// Keep the rotation, row maximum, scale and output packing in one body. FixedColumns is
+// 0 (any width, up to eight warps), 4096 (two warps) or 2048 (one warp, no barrier).
 template <bool BFloat, int FixedColumns = 0>
 __device__ __forceinline__ void convrot_rotate_quantize_row(float (&v)[64], float *shared,
                                                                  float *peaks, int8_t *q,
@@ -511,7 +557,7 @@ __device__ __forceinline__ void convrot_rotate_quantize_row(float (&v)[64], floa
                 v[i], v[i + 1], v[i + 2], v[i + 3]};
     }
     __syncwarp();
-    unsigned held[32];
+    ConvRotHeld held[32];
     float peak = 0;
     if (active) {
 #pragma unroll
@@ -537,47 +583,49 @@ __device__ __forceinline__ void convrot_rotate_quantize_row(float (&v)[64], floa
                         convrot_h4_sum(slot == 3 ? convrot_neg(a) : a, slot == 2 ? convrot_neg(b) : b,
                                        slot == 1 ? convrot_neg(c) : c, slot == 0 ? convrot_neg(d) : d);
                     int vi = slot * 16 + chunk * 4 + pair * 2;
-                    held[vi / 2] = convrot_numerator<BFloat>(y);
+                    held[vi / 2] = convrot_hold<BFloat>(y);
                     peak = fmaxf(peak, fabsf(y.x));
                     peak = fmaxf(peak, fabsf(y.y));
                 }
             }
         }
     }
-    if constexpr (FixedColumns) {
+    if constexpr (FixedColumns == 4096) {
 #pragma unroll
         for (int shift = 1; shift < 32; shift *= 2)
             peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, shift));
     } else {
         peak = __uint_as_float(__reduce_max_sync(0xffffffff, __float_as_uint(peak)));
     }
-    if ((t & 31) == 0)
-        peaks[t / 32] = peak;
-    __syncthreads();
-    if constexpr (FixedColumns) {
-        peak = fmaxf(peaks[0], peaks[1]);
-    } else {
-        peak = peaks[0];
+    if constexpr (FixedColumns != 2048) {
+        if ((t & 31) == 0)
+            peaks[t / 32] = peak;
+        __syncthreads();
+        if constexpr (FixedColumns) {
+            peak = fmaxf(peaks[0], peaks[1]);
+        } else {
+            peak = peaks[0];
 #pragma unroll
-        for (int w = 1; w < 8; ++w)
-            if (w < blockDim.x / 32)
-                peak = fmaxf(peak, peaks[w]);
+            for (int w = 1; w < 8; ++w)
+                if (w < blockDim.x / 32)
+                    peak = fmaxf(peak, peaks[w]);
+        }
     }
     using Input = std::conditional_t<BFloat, nv_bfloat16, half>;
     const float scale = convrot_int8_scale<Input>(peak);
     if (t == 0)
         scales[row] = scale;
     float inv;
-    const float rounded_scale = to_float(from_float<Input>(scale));
-    asm("rcp.approx.ftz.f32 %0,%1;" : "=f"(inv) : "f"(rounded_scale));
+    const float divisor = convrot_divisor<Input>(scale);
+    asm("rcp.approx.ftz.f32 %0,%1;" : "=f"(inv) : "f"(divisor));
     if (active) {
 #pragma unroll
         for (int slot = 0; slot < 4; slot++) {
             uint4 out;
-            out.x = convrot_encode_int8x4<BFloat>(held[slot * 8], held[slot * 8 + 1], inv);
-            out.y = convrot_encode_int8x4<BFloat>(held[slot * 8 + 2], held[slot * 8 + 3], inv);
-            out.z = convrot_encode_int8x4<BFloat>(held[slot * 8 + 4], held[slot * 8 + 5], inv);
-            out.w = convrot_encode_int8x4<BFloat>(held[slot * 8 + 6], held[slot * 8 + 7], inv);
+            out.x = convrot_pack<BFloat>(held[slot * 8], held[slot * 8 + 1], inv);
+            out.y = convrot_pack<BFloat>(held[slot * 8 + 2], held[slot * 8 + 3], inv);
+            out.z = convrot_pack<BFloat>(held[slot * 8 + 4], held[slot * 8 + 5], inv);
+            out.w = convrot_pack<BFloat>(held[slot * 8 + 6], held[slot * 8 + 7], inv);
             *reinterpret_cast<uint4 *>(q + int64_t(row) * columns + (t / 4) * 256 + (t % 4) * 16 +
                                        slot * 64) = out;
         }
@@ -674,6 +722,29 @@ __global__ __launch_bounds__(256) void quantize_convrot_runtime(
     convrot_read_row<BFloat>(shared, v, t);
     __syncthreads();
     convrot_rotate_quantize_row<BFloat>(v, shared, peaks, q, scales, t, row, columns);
+}
+
+// 2048 columns: the 32 lanes of one warp hold the row, 64 values each, so the row maximum
+// is a warp reduction and the block has no barrier.
+template <bool BFloat>
+__global__ __launch_bounds__(32) void quantize_convrot_2048(
+    int8_t *__restrict__ q, float *__restrict__ scales, const uint16_t *__restrict__ raw_input) {
+    __shared__ __align__(128) float shared[2048];
+    int t = threadIdx.x, row = blockIdx.x;
+    unsigned sm = unsigned(__cvta_generic_to_shared(shared));
+#pragma unroll
+    for (int chunk = 0; chunk < 8; chunk++) {
+        int logical = t * 8 + chunk * 256;
+        int physical = logical ^ (((logical >> 6) & 7) << 3);
+        asm volatile("cp.async.cg.shared.global [%0],[%1],16;" ::"r"(sm + physical * 2),
+                     "l"(raw_input + int64_t(row) * 2048 + logical) : "memory");
+    }
+    asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+    __syncwarp();
+    float v[64];
+    convrot_read_row<BFloat>(shared, v, t);
+    __syncwarp();
+    convrot_rotate_quantize_row<BFloat, 2048>(v, shared, nullptr, q, scales, t, row, 2048);
 }
 #else
 
@@ -2061,6 +2132,8 @@ quantize_int8_convrot_cluster_kernel(
 #ifdef COMFY_BUILD_CONVROT_FAST
 // The targets whose image loads a row with the bulk tensor copy (COMFY_CONVROT_BULK_LOAD).
 static bool convrot_bulk_load(int cc) { return cc >= 90 && cc < 120; }
+// The targets whose image packs from fp32 (COMFY_CONVROT_FP32_PACK).
+static bool convrot_fp32_pack(int cc) { return cc >= 100; }
 
 static bool convrot_has_image(int cc) {
     constexpr int images[] = {COMFY_CONVROT_CCS};
@@ -2072,10 +2145,12 @@ static bool convrot_has_image(int cc) {
     return false;
 }
 
+// fp32_codes: take the kernel only where it gives the fp32-division quantizer's codes.
 bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scales,
-                                    int64_t rows, int columns, int dtype, cudaStream_t stream) {
-    if ((dtype != 1 && dtype != 2) || columns < 3072 || columns > 16384 || columns % 256 ||
-        rows <= 8 || rows > std::numeric_limits<int>::max() ||
+                                    int64_t rows, int columns, int dtype, cudaStream_t stream,
+                                    bool fp32_codes) {
+    if ((dtype != 1 && dtype != 2) || (columns < 3072 && columns != 2048) || columns > 16384 ||
+        columns % 256 || rows <= 8 || rows > std::numeric_limits<int>::max() ||
         reinterpret_cast<uintptr_t>(input) % 16 || reinterpret_cast<uintptr_t>(output) % 16)
         return false;
     int device, major, minor;
@@ -2088,9 +2163,12 @@ bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scal
     int cc = major * 10 + minor;
     if (cc < 86 || !convrot_has_image(cc) || (cc < 90 && columns > 8192))
         return false;
+    // The one-warp 2048-column kernel has run on the fp32-pack targets only.
+    if (!convrot_fp32_pack(cc) && (fp32_codes || columns == 2048))
+        return false;
     const int threads = ((columns / 64 + 31) / 32) * 32;
     CUtensorMap map{};
-    if (convrot_bulk_load(cc)) {
+    if (convrot_bulk_load(cc) && columns != 2048) {
         // Resolve once, without adding a libcuda dependency. Encoding is host-only
         // and uses the current call's pointer and dimensions, including in capture.
         static const auto encode = []() -> PFN_cuTensorMapEncodeTiled_v12000 {
@@ -2121,7 +2199,14 @@ bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scal
         }
     }
 
-    if (dtype == 2 && columns == 4096) {
+    if (columns == 2048) {
+        if (dtype == 2)
+            quantize_convrot_2048<true><<<static_cast<unsigned int>(rows), 32, 0, stream>>>(
+                static_cast<int8_t *>(output), scales, static_cast<const uint16_t *>(input));
+        else
+            quantize_convrot_2048<false><<<static_cast<unsigned int>(rows), 32, 0, stream>>>(
+                static_cast<int8_t *>(output), scales, static_cast<const uint16_t *>(input));
+    } else if (dtype == 2 && columns == 4096) {
         quantize_int8_rowwise_convrot_bf16_kernel<<<static_cast<unsigned int>(rows), 64, 0, stream>>>(
             map, static_cast<int8_t *>(output), scales, static_cast<const nv_bfloat16 *>(input));
     } else if (dtype == 2) {
@@ -2227,15 +2312,15 @@ void launch_quantize_int8_rowwise_convrot_kernel(
         throw std::runtime_error("convrot fused kernel only supports K <= INT_MAX");
     }
 
-// The fast kernel holds the rotated row in bf16 and multiplies by rcp.approx of the
-// bf16-rounded scale: the roundings the fp32 division removes. int8_linear's quantizer
-// keeps it off (COMFY_CONVROT_FAST_BF16_DIVISION). This standalone quantizer runs it: a
-// trainer calls it on the backward's dY, where it leaves a LoRA gradient within 1% of
-// fp32 division's.
+// Below sm_100 the fast kernel holds the rotated row in bf16 and multiplies by rcp.approx
+// of the bf16-rounded scale: the roundings the fp32 division removes. From sm_100 it packs
+// from fp32 and gives fp32 division's codes. This standalone quantizer runs it on every
+// target; int8_linear's quantizer where the codes are fp32 division's.
 #if defined(COMFY_HAVE_CONVROT_BF16)
     if (!stochastic && num_cols <= 16384 && num_rows > 8) {
         if (comfy::try_quantize_int8_convrot_fast(
-                input, output, static_cast<float *>(scales), num_rows, int(num_cols), input_dtype_code, stream))
+                input, output, static_cast<float *>(scales), num_rows, int(num_cols), input_dtype_code, stream,
+                false))
             return;
     }
 #endif
@@ -2557,10 +2642,19 @@ void launch_quantize_int8_rowwise_convrot64_kernel(
         throw std::runtime_error("convrot64 fused kernel: rms_norm activation requires a weight");
     }
 
-#if defined(COMFY_HAVE_CONVROT_BF16) && defined(COMFY_CONVROT_FAST_BF16_DIVISION)
+// The fast kernel where its codes are fp32 division's (sm_100 and later);
+// COMFY_CONVROT_FAST_BF16_DIVISION takes it on the earlier targets too, with their bf16
+// roundings.
+#if defined(COMFY_HAVE_CONVROT_BF16)
+#ifdef COMFY_CONVROT_FAST_BF16_DIVISION
+    constexpr bool kFastNeedsFp32Codes = false;
+#else
+    constexpr bool kFastNeedsFp32Codes = true;
+#endif
     if (!stochastic && act_code == comfy::kActNone && num_cols <= 16384 &&
         comfy::try_quantize_int8_convrot_fast(
-            input, output, static_cast<float *>(scales), num_rows, int(num_cols), input_dtype_code, stream))
+            input, output, static_cast<float *>(scales), num_rows, int(num_cols), input_dtype_code, stream,
+            kFastNeedsFp32Codes))
         return;
 #endif
 
