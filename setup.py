@@ -242,9 +242,6 @@ class CMakeBuildExt(build_ext):
                         f"Windows ARM64 CUDA runtime library not found: {arm64_cudart}"
                     )
                 cmake_args.append(f"-DCUDA_CUDART={cmake_path(arm64_cudart)}")
-
-            if os.name == "nt":
-                # MSVC stops in cute/stride.hpp (C3545) without it: ARM64, and x64 from CUDA 13.3
                 cmake_args.append("-DCOMFY_MSVC_PERMISSIVE=ON")
 
         build_args = ["--config", config]
