@@ -23,7 +23,7 @@
  */
 
 #pragma once
-#include <cuda/pipeline>
+#include "cuda_pipeline.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
